@@ -55,6 +55,35 @@ traders:
 
 `portfolioId` 取 `https://www.binance.com/zh-CN/copy-trading/lead-details/<这串数字>`。
 
+每个交易员可选配置 `telegramChatId`（私聊或群组，群组为负数），信号会推到该聊天；不填则回落到全局 `TELEGRAM_CHAT_ID`，从而让不同带单员推到不同的 Telegram 群/私聊。
+
+## 自动跟单（实时下单）
+
+在原「只出信号、人工跟单」基础上，可选开启自动跟单：读取带单员的已成交委托，自动在跟随账户的币安合约下对应的市价单。
+
+### 安全默认
+- `copy.enabled` 默认 `false`：完全不接触下单接口。
+- `copy.dryRun` 默认 `true`：只记录「将要下的单」并写日志，不下真单。
+- 每个 (交易员, 订单指纹, 动作) 只尝试下单一次，失败不自动重试，避免重复成交。
+- `maxNotionalUsd` 做单笔硬上限；`maxPositionNotionalUsd` 做单币种持仓名义上限。
+
+### 仓位计算
+- `sizing: ratio`：跟单名义额 = 带单员本笔名义额 × `ratio`（再封顶到 `maxNotionalUsd`）。
+- `sizing: fixed`：每笔开/加仓固定 `fixedNotionalUsd`。
+- 开/加仓：多头 BUY、空头 SELL；减/平仓：按带单员减仓比例等比减跟随持仓，平仓则平掉跟随全部持仓。
+- `positionMode: hedge` 使用双向持仓（LONG/SHORT）；`oneway` 使用单向（BOTH + reduceOnly）。
+
+### 环境变量
+| 变量 | 说明 |
+|---|---|
+| `BINANCE_API_KEY` | 合约 API Key（copy.enabled=true 时必填） |
+| `BINANCE_API_SECRET` | 合约 API Secret |
+| `BINANCE_FAPI_BASE_URL` | 合约 API 域名，测试网用 `https://testnet.binancefuture.com` |
+
+需要给 API Key 开启「合约交易」权限，**不要**把 Key/Secret 写进配置文件或提交到版本库。
+
+> 风险提示：自动下单会直接产生真实成交，带单员的订单延迟、滑点、强平风险由跟随者自行承担。建议先用 `dryRun: true` 与测试网验证，再在小资金上开启。
+
 ## 常驻
 
 ```bash

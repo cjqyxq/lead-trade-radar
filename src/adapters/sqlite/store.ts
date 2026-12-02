@@ -52,6 +52,24 @@ export interface OrderSnapshot {
   totalPnl: number;
 }
 
+/** 跟单订单记录：幂等去重，一次订单只尝试下单一次，失败不自动重试。 */
+export interface CopyOrderRow {
+  traderId: string;
+  copyKey: string;
+  symbol: string;
+  action: string;
+  side: string;
+  positionSide: string;
+  status: string; // pending | placed | dry_run | skipped | failed
+  intentQty: number;
+  notionalUsd: number;
+  reduceOnly: boolean;
+  orderId: number | null;
+  message: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
 const MIGRATIONS = [
   `
   CREATE TABLE IF NOT EXISTS trader (
@@ -141,6 +159,26 @@ const MIGRATIONS = [
     pending_since INTEGER,
     updated_at INTEGER NOT NULL
   );
+  `,
+  `
+  CREATE TABLE IF NOT EXISTS copy_order (
+    trader_id TEXT NOT NULL,
+    copy_key TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    action TEXT NOT NULL,
+    side TEXT NOT NULL,
+    position_side TEXT NOT NULL,
+    status TEXT NOT NULL,
+    intent_qty REAL NOT NULL,
+    notional_usd REAL NOT NULL,
+    reduce_only INTEGER NOT NULL DEFAULT 0,
+    order_id TEXT,
+    message TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (trader_id, copy_key)
+  );
+  CREATE INDEX IF NOT EXISTS copy_order_trader ON copy_order(trader_id, copy_key);
   `,
 ];
 
@@ -340,6 +378,25 @@ export class Store {  private readonly db: DatabaseSync;
       .run(traderId, dedupeKey);
   }
 
+  /**
+   * 原子认领一条待发信号（多进程/多实例防重发）。
+   * 只有把 sent_at 从 NULL 改成非空的那一个调用返回 true，其余返回 false。
+   * 抢到认领的进程负责发送；发送失败再 releaseSignalClaim 放回队列。
+   */
+  claimSignal(traderId: string, dedupeKey: string, at: number): boolean {
+    const result = this.db
+      .prepare("UPDATE signal SET sent_at = ? WHERE trader_id = ? AND dedupe_key = ? AND sent_at IS NULL")
+      .run(at, traderId, dedupeKey);
+    return Number(result.changes) > 0;
+  }
+
+  /** 释放认领（发送失败时）：仅当尚未真正发出（message_id 为空）才放回队列，避免覆盖已发状态。 */
+  releaseSignalClaim(traderId: string, dedupeKey: string): void {
+    this.db
+      .prepare("UPDATE signal SET sent_at = NULL WHERE trader_id = ? AND dedupe_key = ? AND message_id IS NULL")
+      .run(traderId, dedupeKey);
+  }
+
   listOrderSnapshots(traderId: string, baseKey: string): OrderSnapshot[] {
     const rows = this.db
       .prepare("SELECT * FROM order_snapshot WHERE trader_id = ? AND base_key = ?")
@@ -368,6 +425,75 @@ export class Store {  private readonly db: DatabaseSync;
 
   deleteOrderSnapshot(traderId: string, fingerprint: string): void {
     this.db.prepare("DELETE FROM order_snapshot WHERE trader_id = ? AND fingerprint = ?").run(traderId, fingerprint);
+  }
+
+  private static mapCopyOrder(row: Record<string, unknown>): CopyOrderRow {
+    return {
+      traderId: String(row.trader_id),
+      copyKey: String(row.copy_key),
+      symbol: String(row.symbol),
+      action: String(row.action),
+      side: String(row.side),
+      positionSide: String(row.position_side),
+      status: String(row.status),
+      intentQty: Number(row.intent_qty),
+      notionalUsd: Number(row.notional_usd),
+      reduceOnly: Number(row.reduce_only) === 1,
+      orderId: row.order_id === null ? null : Number(row.order_id),
+      message: row.message === null || row.message === undefined ? null : String(row.message),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  getCopyOrder(traderId: string, copyKey: string): CopyOrderRow | null {
+    const row = this.db
+      .prepare("SELECT * FROM copy_order WHERE trader_id = ? AND copy_key = ?")
+      .get(traderId, copyKey) as Record<string, unknown> | undefined;
+    return row ? Store.mapCopyOrder(row) : null;
+  }
+
+  /** 原子性地预留一个跟单订单；返回 true=新插入（可继续下单），false=已存在（重复，不处理）。 */
+  tryReserveCopyOrder(
+    traderId: string,
+    copyKey: string,
+    symbol: string,
+    action: string,
+    side: string,
+    positionSide: string,
+    intentQty: number,
+    notionalUsd: number,
+    reduceOnly: boolean,
+  ): boolean {
+    const now = Date.now();
+    const result = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO copy_order (trader_id, copy_key, symbol, action, side, position_side, status, intent_qty, notional_usd, reduce_only, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        traderId,
+        copyKey,
+        symbol,
+        action,
+        side,
+        positionSide,
+        intentQty,
+        notionalUsd,
+        reduceOnly ? 1 : 0,
+        now,
+        now,
+      );
+    return Number(result.changes) > 0;
+  }
+
+  updateCopyOrder(traderId: string, copyKey: string, status: string, message: string | null, orderId: number | null): void {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `UPDATE copy_order SET status = ?, message = ?, order_id = ?, updated_at = ? WHERE trader_id = ? AND copy_key = ?`,
+      )
+      .run(status, message, orderId, now, traderId, copyKey);
   }
 
   listSignals(limit = 20): SignalRow[] {

@@ -11,8 +11,11 @@
 import { fileURLToPath } from "node:url";
 import { BapiClient, BapiError } from "../adapters/binance/bapi.ts";
 import { createDepthFetcher, createMarkPriceFetcher } from "../adapters/binance/market.ts";
+import { FuturesTradeClient, type FuturesTradeClientOptions } from "../adapters/binance/trade.ts";
 import { Store } from "../adapters/sqlite/store.ts";
-import { TelegramClient } from "../adapters/telegram/client.ts";
+import { TelegramRouter, type Notifier } from "../adapters/telegram/client.ts";
+import { CopyExecutor } from "../app/copier.ts";
+import type { CopySizingConfig, SymbolFilters } from "../domain/copy.ts";
 import { FxTwitterClient } from "../adapters/x/client.ts";
 import { TraderRunner } from "../app/runner.ts";
 import { loadConfig, pollMsOf, type TraderConfig } from "../config/config.ts";
@@ -29,22 +32,91 @@ const client = new BapiClient({ fetch });
 const priceOf = createMarkPriceFetcher(fetch);
 const depthOf = createDepthFetcher(fetch);
 const tweetSource = new FxTwitterClient({ fetch });
-const notifier =
-  push && process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID
-    ? new TelegramClient({
-        token: process.env.TELEGRAM_BOT_TOKEN,
-        chatId: process.env.TELEGRAM_CHAT_ID,
-        fetch,
-      })
-    : null;
-
-if (push && !notifier) {
-  throw new Error("push=true 但缺少 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID");
-}
 
 const log = (message: string, extra: Record<string, unknown> = {}) => {
   console.log(JSON.stringify({ ts: new Date().toISOString(), message, ...extra }));
 };
+
+// 每个带单员可以独立配置机器人 token 所在的环境变量名（traders.yaml 的 telegramBotTokenEnv）
+// 与专属聊天 id（telegramChatId）；未配置的回落到全局 fallback。
+const fallbackToken = process.env.TELEGRAM_BOT_TOKEN ?? null;
+const fallbackChatId = process.env.TELEGRAM_CHAT_ID ?? null;
+
+const routes = new Map<string, { token: string; chatId: string }>();
+for (const trader of config.traders) {
+  if (!trader.telegramChatId) continue;
+  const token = trader.telegramBotTokenEnv ? process.env[trader.telegramBotTokenEnv] : undefined;
+  if (token) {
+    routes.set(trader.id, { token, chatId: trader.telegramChatId });
+  }
+}
+
+let notifier: Notifier | null = null;
+if (push) {
+  if (!fallbackToken && routes.size === 0) {
+    throw new Error(
+      "push=true 但没有可用的 Telegram 机器人：请设置 TELEGRAM_BOT_TOKEN，或在 traders.yaml 里给交易员配置 telegramBotTokenEnv",
+    );
+  }
+  if (!fallbackChatId && routes.size === 0) {
+    throw new Error(
+      "push=true 但没有可用的 Telegram 聊天：请设置 TELEGRAM_CHAT_ID，或在 traders.yaml 里给交易员配置 telegramChatId",
+    );
+  }
+  for (const trader of config.traders) {
+    const hasRoute = routes.has(trader.id);
+    if (
+      trader.enabled &&
+      !hasRoute &&
+      (!fallbackToken || !fallbackChatId)
+    ) {
+      log("交易员未配置 Telegram token/chat id 且无全局回落，消息将被丢弃", { trader: trader.id });
+    }
+  }
+  notifier = new TelegramRouter({ fetch, routes, fallbackToken, fallbackChatId });
+}
+
+// 自动跟单：构造带签名的合约交易客户端；未启用或缺少密钥时为 null，绝不下单。
+const copyConfig: CopySizingConfig = {
+  enabled: config.copy?.enabled ?? false,
+  dryRun: config.copy?.dryRun ?? true,
+  positionMode: config.copy?.positionMode ?? "hedge",
+  leverage: config.copy?.leverage ?? null,
+  sizing: config.copy?.sizing ?? "ratio",
+  ratio: config.copy?.ratio ?? 1,
+  fixedNotionalUsd: config.copy?.fixedNotionalUsd ?? 100,
+  maxNotionalUsd: config.copy?.maxNotionalUsd ?? 500,
+  maxPositionNotionalUsd: config.copy?.maxPositionNotionalUsd ?? null,
+  symbols: config.copy?.symbols ?? [],
+};
+
+let tradeClient: FuturesTradeClient | null = null;
+if (copyConfig.enabled) {
+  const apiKey = process.env.BINANCE_API_KEY;
+  const apiSecret = process.env.BINANCE_API_SECRET;
+  if (!apiKey || !apiSecret) {
+    throw new Error("copy.enabled=true 但缺少 BINANCE_API_KEY / BINANCE_API_SECRET");
+  }
+  const tradeOpts: FuturesTradeClientOptions = { apiKey, apiSecret, fetch };
+  if (process.env.BINANCE_FAPI_BASE_URL) {
+    tradeOpts.baseUrl = process.env.BINANCE_FAPI_BASE_URL;
+  }
+  tradeClient = new FuturesTradeClient(tradeOpts);
+}
+const copyFilters = new Map<string, SymbolFilters>();
+const leverageSet = new Set<string>();
+const copier =
+  tradeClient !== null
+    ? new CopyExecutor({
+        client: tradeClient,
+        store,
+        config: copyConfig,
+        filters: copyFilters,
+        now: Date.now,
+        log,
+        leverageSet,
+      })
+    : null;
 
 const enabledTraders = config.traders
   .filter((trader) => trader.enabled)
@@ -56,9 +128,13 @@ const enabledTraders = config.traders
     }
     return true;
   });
-const runners = enabledTraders.map((trader) => makeRunner(trader, { push, notifier }));
+const runners = enabledTraders.map((trader) => makeRunner(trader, { push, notifier }, copier));
 
-function makeRunner(trader: TraderConfig, options: { push: boolean; notifier: TelegramClient | null }): TraderRunner {
+function makeRunner(
+  trader: TraderConfig,
+  options: { push: boolean; notifier: Notifier | null },
+  copier: CopyExecutor | null,
+): TraderRunner {
   return new TraderRunner(
     {
       store,
@@ -71,6 +147,7 @@ function makeRunner(trader: TraderConfig, options: { push: boolean; notifier: Te
       priceOf,
       depthOf,
       tweetSource,
+      copier,
     },
     trader,
   );
@@ -82,8 +159,21 @@ let stopping = false;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/** 币安“带单项目已关闭 / 不存在”的业务码集合：11012030=已关闭，11012028=当前项目已关闭，11021007=项目不存在。 */
+const CLOSED_PROJECT_CODES = new Set(["11012030", "11012028", "11021007"]);
+
+/** 判断是否属于“带单项目已关闭/不存在”这类**终态**错误：重试无意义，应停止监控该交易员。 */
 function isProjectClosed(error: unknown): boolean {
-  return error instanceof BapiError && error.code === "11012030";
+  if (!(error instanceof BapiError)) return false;
+  if (error.code && CLOSED_PROJECT_CODES.has(error.code)) return true;
+  // 兜底：不同接口返回的文案略有差异，按关键字识别。
+  return /项目已关闭|项目不存在|项目已下线/.test(error.message);
+}
+
+/** 停止监控时记录的具体原因（带业务码，便于排查）。 */
+function closedReason(error: unknown): string {
+  const code = error instanceof BapiError && error.code ? error.code : "?";
+  return `带单项目已关闭或不存在（${code}）`;
 }
 
 async function startTrader(runner: TraderRunner, trader: TraderConfig, index: number): Promise<void> {
@@ -97,12 +187,12 @@ async function startTrader(runner: TraderRunner, trader: TraderConfig, index: nu
       await runner.bootstrapIfNeeded();
       break;
     } catch (error) {
-      await runner.reportFailure(error);
-      // 带单项目已关闭：重试没有意义，告警后停止该交易员。
+      // 带单项目已关闭/不存在：重试没有意义，直接停止该交易员（先于失败计数，避免误报“连续失败”）。
       if (isProjectClosed(error)) {
-        await runner.disable("带单项目已关闭（11012030）");
+        await runner.disable(closedReason(error));
         return;
       }
+      await runner.reportFailure(error);
       await sleep(30_000);
     }
   }
@@ -110,7 +200,7 @@ async function startTrader(runner: TraderRunner, trader: TraderConfig, index: nu
 
   // 重开时先按 shadow 语义静默追平停机期间的订单/划转：账本连续，但不补推历史。
   if (config.skipBacklogOnStart && push) {
-    const silent = makeRunner(trader, { push: false, notifier: null });
+    const silent = makeRunner(trader, { push: false, notifier: null }, null);
     // 追平完成前不进入正式轮询，避免任何积压落到会推送的那条路径上。
     while (!stopping) {
       try {
@@ -126,7 +216,7 @@ async function startTrader(runner: TraderRunner, trader: TraderConfig, index: nu
       } catch (error) {
         log("启动静默追平失败", { trader: trader.id, error: String(error) });
         if (isProjectClosed(error)) {
-          await runner.disable("带单项目已关闭（11012030）");
+          await runner.disable(closedReason(error));
           return;
         }
         await sleep(30_000);
@@ -152,13 +242,14 @@ async function tick(runner: TraderRunner): Promise<void> {
       log("本轮信号", { trader: runner.ref.id, count: emitted.length });
     }
   } catch (error) {
-    await runner.reportFailure(error);
     if (isProjectClosed(error)) {
       const timer = timers.get(runner.ref.id);
       if (timer) clearInterval(timer);
       timers.delete(runner.ref.id);
-      await runner.disable("带单项目已关闭（11012030）");
+      await runner.disable(closedReason(error));
+      return;
     }
+    await runner.reportFailure(error);
   }
 }
 

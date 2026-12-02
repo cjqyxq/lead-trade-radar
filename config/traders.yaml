@@ -8,14 +8,69 @@ push: true
 # true = 启动时把停机期间的订单/划转静默入库（账本连续），但不补推历史，只推启动后的新单。
 skipBacklogOnStart: true
 
+# 自动跟单（实时下单）：默认关闭且 dryRun，绝不下真单。
+# 需要设置 BINANCE_API_KEY / BINANCE_API_SECRET 环境变量。
+copy:
+  enabled: false
+  dryRun: true
+  positionMode: hedge          # hedge=双向持仓，oneway=单向
+  # leverage: 5                # 下单前设置杠杆；不填则不改
+  sizing: ratio                # ratio=按带单员名义额倍数，fixed=固定名义额
+  ratio: 1.0                   # 1=同名义额，0.5=一半
+  # fixedNotionalUsd: 100      # sizing=fixed 时每笔名义额
+  maxNotionalUsd: 500          # 单笔硬上限
+  # maxPositionNotionalUsd: 5000  # 单币种持仓名义上限
+  # symbols: [ETHUSDT]         # 只跟这些交易对；为空=全部
+
 traders:
   - id: aoying
     portfolioId: "5075281354358777856"
     label: 熬鹰资本
     enabled: true
-    # 缺省继承全局 pollSeconds；这个人的交易节奏慢，60 秒足够。
+    # 该交易员专属的 Telegram 聊天 id（私聊或群组，群组为负数）。
+    # 不填则回落到全局 TELEGRAM_CHAT_ID；每个带单员可推到不同群/不同 bot。
+    # 专属机器人：aoying_chat_bot
+    telegramBotTokenEnv: AOYING_CHAT_BOT_TOKEN
+    telegramChatId: "8970563016"
     pollSeconds: 60
     # 信号推送成功后，再推他 X 上的新推文（原创 + 自引线程，按 ID 去重）。
     xHandle: thankUcrypto
     # 单次最多合并推送多少条新推文；超出的更早推文跳过。
     xMaxTweetsPerPush: 10
+
+  - id: ethsun
+    portfolioId: "5221328836951983617"
+    label: Eth孙满仓
+    enabled: true
+    # 专属私聊：Eth_sun_bot 与 Jianqiao Chen 的私聊 chat id
+    telegramBotTokenEnv: ETH_SUN_BOT_TOKEN
+    telegramChatId: "8970563016"
+    pollSeconds: 60
+
+  - id: jingmu
+    portfolioId: "5305355976370339073"
+    label: 金木爱交易
+    enabled: true
+    # 专属私聊：jingmu_chat_bot 与 Jianqiao Chen 的私聊 chat id
+    telegramBotTokenEnv: JINGMU_CHAT_BOT_TOKEN
+    telegramChatId: "8970563016"
+    pollSeconds: 60
+
+  - id: alpha
+    portfolioId: "5152672783936404993"
+    label: Alpha猎手2026
+    enabled: true
+    # 专属私聊：Alpha_chat_bot 与 Jianqiao Chen 的私聊 chat id
+    telegramBotTokenEnv: ALPHA_CHAT_BOT_TOKEN
+    telegramChatId: "8970563016"
+    pollSeconds: 60
+
+  - id: hai-keyi-zheyang
+    portfolioId: "5300322532383757057"
+    label: 还可以这样
+    # 币安已关闭该项目（BapiError 11012028：当前项目已关闭），停止监控
+    enabled: false
+    # 专属机器人 token 从本机 .env 的 HAI_KEYI_ZHEYANG_BOT_TOKEN 读取
+    telegramBotTokenEnv: HAI_KEYI_ZHEYANG_BOT_TOKEN
+    telegramChatId: "8970563016"
+    pollSeconds: 60

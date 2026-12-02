@@ -9,6 +9,14 @@ export interface TelegramResult {
   messageId: number | null;
 }
 
+/**
+ * 推送抽象：按交易员路由，保证每个带单员可以发到不同的聊天。
+ * 生产实现见 `TelegramRouter`，测试注入假实现。
+ */
+export interface Notifier {
+  sendMessage(traderId: string, text: string): Promise<TelegramResult>;
+}
+
 export class TelegramError extends Error {
   readonly status: number;
 
@@ -84,5 +92,58 @@ export class TelegramClient {
       }
       return { messageId: body.result?.message_id ?? null };
     }
+  }
+}
+
+export interface TelegramRouterOptions {
+  fetch: typeof fetch;
+  /** traderId → { token, chatId } 该交易员消息应使用的机器人与聊天；缺失的回落到全局 fallback。 */
+  routes: Map<string, { token: string; chatId: string }>;
+  /** 未单独配置机器人的交易员使用的全局 token；缺失时按永久失败丢弃。 */
+  fallbackToken: string | null;
+  /** 未单独配置聊天的交易员使用的全局聊天；缺失时按永久失败丢弃。 */
+  fallbackChatId: string | null;
+  timeoutMs?: number;
+  maxAttempts?: number;
+}
+
+/**
+ * 多机器人/多聊天路由：每个交易员的消息按 (bot token, chat id) 路由，
+ * 可让不同带单员推到不同的机器人/不同群；未配置的走全局 fallback。
+ * 按 `${token}|${chatId}` 缓存 TelegramClient，避免重复构造。
+ */
+export class TelegramRouter implements Notifier {
+  private readonly clients = new Map<string, TelegramClient>();
+  private readonly timeoutMs: number;
+  private readonly maxAttempts: number;
+
+  constructor(private readonly options: TelegramRouterOptions) {
+    this.timeoutMs = options.timeoutMs ?? 15_000;
+    this.maxAttempts = options.maxAttempts ?? 3;
+  }
+
+  async sendMessage(traderId: string, text: string): Promise<TelegramResult> {
+    const route = this.options.routes.get(traderId);
+    const token = route?.token ?? this.options.fallbackToken;
+    const chatId = route?.chatId ?? this.options.fallbackChatId;
+    if (!token || !chatId) {
+      throw new TelegramError(`交易员 ${traderId} 未配置 Telegram token/chat id`, 400);
+    }
+    return this.clientFor(`${token}|${chatId}`, token, chatId).sendMessage(text);
+  }
+
+  private clientFor(key: string, token: string, chatId: string): TelegramClient {
+    let client = this.clients.get(key);
+    if (!client) {
+      client = new TelegramClient({
+        token,
+        chatId,
+        fetch: this.options.fetch,
+        timeoutMs: this.timeoutMs,
+        maxAttempts: this.maxAttempts,
+      });
+      this.clients.set(key, client);
+    }
+    return client;
   }
 }

@@ -256,3 +256,39 @@ Telegram Bot API `sendMessage`，纯文本。
 4. 推定持仓在「启动前已有存量仓」时不准确，这是数据源限制。
 5. X 推文依赖第三方镜像 fxtwitter：失效时只记日志，不单独发告警；图片/视频只有数量提示，
    不展开媒体；引用帖只显示他自己的正文和原帖链接，不展开被引用内容。
+
+## §13 自动跟单（实时下单）
+
+在 §1–§11「只出信号、人工跟单」基础上，可选开启自动跟单：读取带单员的已成交委托，自动在跟随账户的币安合约下下对应的市价单。
+
+### 安全默认
+1. `copy.enabled` 默认 `false`：完全不接触下单接口，绝不下真单。
+2. `copy.dryRun` 默认 `true`：只记录「将要下的单」并写日志，不下真单。
+3. 每个 (交易员, 订单指纹, 动作) 只尝试下单一次，失败不自动重试，避免重复成交；记录持久化于 `copy_order` 表，重启不重复。
+4. `maxNotionalUsd` 做单笔名义额硬上限；`maxPositionNotionalUsd` 做单币种持仓名义上限；不在白名单的交易对跳过。
+5. 给 API Key **只开合约交易权限**，Key/Secret 只从环境变量读入，绝不落日志；杠杆设置失败不阻塞下单。
+
+### 触发时机
+- 仅在**实盘 runner** 注入 `CopyExecutor`，且只在一轮 `cycle()` 中发现新订单后调用。
+- bootstrap（首次建账本）和 `skipBacklogOnStart` 的静默追平**不注入 copier**：历史订单不下单，避免重启补仓。
+- 下单失败不阻塞 Telegram 信号推送；`dryRun` 时信号也正常推送，只把下单动作替换成日志。
+
+### 仓位与方向（domain/copy.ts）
+- 仓位模式：`hedge`（双向 LONG/SHORT）或 `oneway`（单向 BOTH + reduceOnly）。
+- 开/加仓：多头 BUY、空头 SELL；`positionSide` 按方向（hedge）或 BOTH（oneway）。
+- 减仓：按带单员减仓占其下单前持仓的比例，等比减跟随持仓；跟随账户无对应持仓或基线未知时跳过。
+- 平仓：跟随账户平掉该方向全部持仓，单向模式下 `reduceOnly=true`。
+- 数量：`ratio` 模式下按带单员名义额 × 比例；`fixed` 模式下固定名义额；最后封顶到 `maxNotionalUsd` 与单币种持仓上限；向下取整到交易对 `stepSize`，低于 `minQty`/`minNotional` 时跳过。
+- 现价：优先用 mark price，无时用带单员成交均价兜底；都无时跳过。
+
+### 环境变量
+| 变量 | 说明 |
+|---|---|
+| `BINANCE_API_KEY` | 合约 API Key（copy.enabled=true 时必填） |
+| `BINANCE_API_SECRET` | 合约 API Secret |
+| `BINANCE_FAPI_BASE_URL` | 合约 API 域名，测试网用 `https://testnet.binancefuture.com` |
+
+### 持久化（§8 补充）
+新增表 `copy_order`：`(trader_id, copy_key) PK`，`copy_key = "<归组键>|<executedQty>|<avgPrice>|<action>"`；字段含 `symbol`、`side`、`position_side`、`status`（pending/placed/dry_run/skipped/failed）、`intent_qty`、`notional_usd`、`reduce_only`、`order_id`、`message`、`created_at`、`updated_at`。
+
+> 风险提示：自动下单直接产生真实成交；带单员的订单延迟、滑点、强平风险由跟随者自行承担。建议先用 `dryRun: true` 与测试网验证，再在小资金上开启。

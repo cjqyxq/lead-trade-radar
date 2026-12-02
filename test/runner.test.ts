@@ -38,7 +38,7 @@ describe("轮询编排", () => {
         store,
         client: fakeClient(orders, positions, detail),
         notifier: {
-          async sendMessage(text: string) {
+          async sendMessage(_traderId: string, text: string) {
             sent.push(text);
             return { messageId: sent.length };
           },
@@ -47,6 +47,7 @@ describe("轮询编排", () => {
         bootstrapDays: 14,
         now: () => 1_794_600_000_000,
         log: () => {},
+        copier: null,
       },
       { id: "aoying", portfolioId: detail.leadPortfolioId, label: detail.nickname, enabled: true },
     );
@@ -79,7 +80,7 @@ describe("轮询编排", () => {
         store,
         client: fakeClient([...orders, synthetic], positions, detail),
         notifier: {
-          async sendMessage(text: string) {
+          async sendMessage(_traderId: string, text: string) {
             sent.push(text);
             return { messageId: sent.length };
           },
@@ -104,7 +105,7 @@ describe("轮询编排", () => {
         store,
         client: fakeClient([...orders, synthetic], positions, detail),
         notifier: {
-          async sendMessage(text: string) {
+          async sendMessage(_traderId: string, text: string) {
             sent.push(text);
             return { messageId: sent.length };
           },
@@ -211,7 +212,7 @@ describe("轮询编排", () => {
     let failNext = true;
 
     const notifier = {
-      async sendMessage(text: string) {
+      async sendMessage(_traderId: string, text: string) {
         if (failNext) {
           failNext = false;
           throw new TelegramError("Telegram 400: chat not found", 400);
@@ -402,7 +403,7 @@ describe("轮询编排", () => {
 
     const sent: string[] = [];
     const notifier = {
-      async sendMessage(text: string) {
+      async sendMessage(_traderId: string, text: string) {
         sent.push(text);
         return { messageId: sent.length };
       },
@@ -448,6 +449,52 @@ describe("轮询编排", () => {
     );
     expect(await live.cycle()).toHaveLength(0);
     expect(sent).toHaveLength(0);
+    store.close();
+  });
+});
+
+describe("发件箱并发（防重复推送）", () => {
+  it("两个交易员并发 flush 时，同一条待发信号只发送一次", async () => {
+    const store = new Store(":memory:");
+    const sends: string[] = [];
+    const notifier = {
+      async sendMessage(_traderId: string, text: string) {
+        // 让出执行点，制造并发交错的机会（真实 bug 就发生在这里：标记已发在 await 之后）
+        await new Promise((r) => setTimeout(r, 5));
+        sends.push(text);
+        return { messageId: sends.length };
+      },
+    };
+
+    // 直接塞入两条待发信号（模拟 outbox 积压）
+    store.insertSignal({ traderId: "aoying", dedupeKey: "k1", action: "close", text: "信号一", createdAt: 1_794_600_000_000, sentAt: null, messageId: null });
+    store.insertSignal({ traderId: "ethsun", dedupeKey: "k2", action: "close", text: "信号二", createdAt: 1_794_600_000_001, sentAt: null, messageId: null });
+
+    const mk = (id: string) =>
+      new TraderRunner(
+        { store, client: {} as BapiClient, notifier, push: true, bootstrapDays: 14, now: () => 1_794_600_000_000, log: () => {} },
+        { id, portfolioId: "portfolio", label: id, enabled: true },
+      );
+
+    // 两个不同交易员的 runner 同时 flush（真实运行中就是各 setInterval 并发）
+    await Promise.all([mk("aoying").flushOutbox(), mk("ethsun").flushOutbox()]);
+
+    // 每条信号恰好发送一次，没有重复
+    expect(sends.filter((s) => s === "信号一")).toHaveLength(1);
+    expect(sends.filter((s) => s === "信号二")).toHaveLength(1);
+    expect(sends).toHaveLength(2);
+    expect(store.listPendingSignals()).toHaveLength(0);
+    store.close();
+  });
+
+  it("原子认领：同一条待发信号只能被一个‘进程’认领（跨进程防重发）", () => {
+    const store = new Store(":memory:");
+    store.insertSignal({ traderId: "ethsun", dedupeKey: "k1", action: "close", text: "x", createdAt: 1, sentAt: null, messageId: null });
+    expect(store.claimSignal("ethsun", "k1", 1_000)).toBe(true); // 进程 A 抢到
+    expect(store.claimSignal("ethsun", "k1", 2_000)).toBe(false); // 进程 B 抢不到
+    expect(store.listPendingSignals()).toHaveLength(0); // 已被认领，不在待发队列
+    store.releaseSignalClaim("ethsun", "k1"); // 释放（模拟发送失败）后重回队列
+    expect(store.listPendingSignals()).toHaveLength(1);
     store.close();
   });
 });
@@ -513,7 +560,7 @@ describe("信号后补推 X 推文", () => {
         store,
         client,
         notifier: {
-          async sendMessage(text: string) {
+          async sendMessage(_traderId: string, text: string) {
             sent.push(text);
             return { messageId: sent.length };
           },
@@ -602,7 +649,7 @@ describe("信号后补推 X 推文", () => {
         store,
         client,
         notifier: {
-          async sendMessage(text: string) {
+          async sendMessage(_traderId: string, text: string) {
             sent.push(text);
             return { messageId: sent.length };
           },

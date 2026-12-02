@@ -1,21 +1,30 @@
+# 参考模板（install.sh 会用真实路径自动生成一份到 /etc/systemd/system/）。
+# 若手动安装，把 /opt/lead-trade-radar 换成你的项目绝对路径。
 [Unit]
-Description=Binance lead trade radar (signal only)
+Description=lead-trade-radar (带单员监控 / 实时跟单)
 After=network-online.target
+Wants=network-online.target
+# 永不被“启动过快”限制，保证出错总能继续重启
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-# %h 是当前用户 home；项目放在 %h/projects/lead-trade-radar 时无需改路径。
-WorkingDirectory=%h/projects/lead-trade-radar
+# 以哪个用户运行（默认 root；如用非 root 需 chown 项目目录）
+User=root
+WorkingDirectory=/opt/lead-trade-radar
+# .env 由 systemd 读取（纯 KEY=VALUE 格式）
+EnvironmentFile=-/opt/lead-trade-radar/.env
+Environment=NODE_ENV=production
+# 若 .env 里配置了 HTTPS_PROXY，则让内置 fetch 走代理
 Environment=NODE_USE_ENV_PROXY=1
-Environment=HTTP_PROXY=http://127.0.0.1:7890
-Environment=HTTPS_PROXY=http://127.0.0.1:7890
-EnvironmentFile=-%h/projects/lead-trade-radar/.env
-# Node 路径按自己的安装位置改（nvm / 系统包都可能不同）。
-ExecStart=%h/.local/opt/node/bin/node --import tsx src/entry/run.ts
+# 直接调用 tsx 运行入口（不要用 npm start，它是 Bash 语法）
+ExecStart=/usr/bin/node /opt/lead-trade-radar/node_modules/tsx/dist/cli.mjs src/entry/run.ts
+# 崩溃/退出后 5 秒自动重启
 Restart=always
 RestartSec=5
 StandardOutput=journal
 StandardError=journal
+NoNewPrivileges=true
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

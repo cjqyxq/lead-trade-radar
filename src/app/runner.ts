@@ -7,19 +7,16 @@
 
 import type { BapiClient } from "../adapters/binance/bapi.ts";
 import type { SignalRow, Store } from "../adapters/sqlite/store.ts";
-import { TelegramError } from "../adapters/telegram/client.ts";
+import { TelegramError, type Notifier } from "../adapters/telegram/client.ts";
 import type { TraderConfig } from "../config/config.ts";
 import { applyAnchor, applyOrder, createLedger, type Ledger } from "../domain/ledger.ts";
 import { orderBaseKey, orderDedupeKey } from "../domain/order.ts";
 import { renderOrderSignal, renderTweetDigest } from "../domain/render.ts";
-import { buildOrderSignal, type TraderRef } from "../domain/signal.ts";
+import { buildOrderSignal, type OrderSignal, type TraderRef } from "../domain/signal.ts";
+import type { CopyExecutor } from "./copier.ts";
 import { compareTweetIds, eligibleTweets, newestTweetId, newTweetsSince, type TweetSource } from "../domain/tweet.ts";
 import type { ClosedPosition, LeadOrder, TraderDetail, TransferRecord } from "../domain/types.ts";
 import type { DepthSnapshot } from "../domain/followability.ts";
-
-export interface Notifier {
-  sendMessage(text: string): Promise<{ messageId: number | null }>;
-}
 
 export interface RunnerDeps {
   store: Store;
@@ -35,6 +32,8 @@ export interface RunnerDeps {
   depthOf?: (symbol: string) => Promise<DepthSnapshot | null>;
   /** X 推文数据源；失败只记日志，不影响信号送达。 */
   tweetSource?: TweetSource | null;
+  /** 自动跟单执行器；仅在实盘 runner 里注入，bootstrap/静默追平不注入。 */
+  copier?: CopyExecutor | null;
 }
 
 const OVERLAP_MS = 120_000;
@@ -47,6 +46,16 @@ const TWEET_RETRY_MS = 5 * 60_000;
 const TRIGGER_ACTIONS = new Set(["open", "add", "reduce", "close", "transfer"]);
 /** 单次推送推文条数上限的默认值（配置里没写时）。 */
 const DEFAULT_MAX_TWEETS = 10;
+
+/** 全局发件箱串行锁：5 个交易员并发轮询时，会同时调用 flushOutbox 读同一批待发信号；
+ * 因为标记“已发送”发生在 await sendMessage 之后，并发会把同一条信号重复发出。
+ * 用 Promise 链串行化，保证同一时刻只有一个 flush 在进行。 */
+let flushChain: Promise<unknown> = Promise.resolve();
+function withFlushLock<T>(task: () => Promise<T>): Promise<T> {
+  const run = flushChain.then(task, task);
+  flushChain = run.then(() => undefined, () => undefined);
+  return run;
+}
 
 export class TraderRunner {
   readonly ref: TraderRef;
@@ -149,6 +158,7 @@ export class TraderRunner {
     const { store, client, now, log, push, notifier } = this.deps;
     const traderId = this.trader.id;
     const emitted: string[] = [];
+    const copySignals: OrderSignal[] = [];
 
     const trader = store.getTrader(traderId);
     if (!trader?.bootstrapDone) {
@@ -261,6 +271,9 @@ export class TraderRunner {
               depth: depths.get(order.symbol) ?? null,
               detectedAt,
             });
+            if (this.deps.copier) {
+              copySignals.push(signal);
+            }
             const text = renderOrderSignal(signal);
             // 先写 outbox 再写订单：即使进程在两条写入之间被杀，事务回滚后下一轮会重做。
             const inserted = store.insertSignal({
@@ -311,6 +324,25 @@ export class TraderRunner {
       }
       store.saveLedger(traderId, ledger);
     });
+
+    // 自动跟单：在订单与账本落库后、发 Telegram 前尽量下单；失败不阻塞信号推送。
+    if (this.deps.copier) {
+      const { now, log } = this.deps;
+      for (const signal of copySignals) {
+        try {
+          const result = await this.deps.copier.execute(signal);
+          if (result.placed) {
+            log("copy placed", { trader: traderId, symbol: result.intent?.symbol, orderId: result.order?.orderId });
+          } else if (result.dryRun) {
+            log("copy dry-run", { trader: traderId, symbol: result.intent?.symbol, reason: result.reason });
+          } else if (result.skipped) {
+            log("copy skipped", { trader: traderId, symbol: result.intent?.symbol, reason: result.reason });
+          }
+        } catch (error) {
+          log("copy 执行异常", { trader: traderId, error: String(error) });
+        }
+      }
+    }
 
     // 资金划转（提现/入金）也是风险信号；拉取失败不影响订单信号。
     const transfers = await client.fetchTransfers(this.trader.portfolioId).catch(() => [] as TransferRecord[]);
@@ -388,8 +420,13 @@ export class TraderRunner {
     }
   }
 
-  /** 发件箱：把所有尚未发送的信号补发出去；失败的下轮再试。返回本轮真正送达的行。 */
-  async flushOutbox(): Promise<SignalRow[]> {
+  /** 发件箱：把所有尚未发送的信号补发出去；失败的下轮再试。返回本轮真正送达的行。
+   * 通过全局锁串行化，避免多交易员并发 flush 时重复发送同一条信号。 */
+  flushOutbox(): Promise<SignalRow[]> {
+    return withFlushLock(() => this.flushOutboxLocked());
+  }
+
+  private async flushOutboxLocked(): Promise<SignalRow[]> {
     const { store, notifier, now, log } = this.deps;
     const sent: SignalRow[] = [];
     if (!notifier) {
@@ -397,8 +434,12 @@ export class TraderRunner {
     }
     const pending = store.listPendingSignals(50);
     for (const row of pending) {
+      // 原子认领：多进程/多实例并存时，同一信号只会被一个进程发出，杜绝重复推送。
+      if (!store.claimSignal(row.traderId, row.dedupeKey, now())) {
+        continue;
+      }
       try {
-        const result = await notifier.sendMessage(row.text);
+        const result = await notifier.sendMessage(row.traderId, row.text);
         store.markSent(row.traderId, row.dedupeKey, now(), result.messageId);
         sent.push(row);
         this.lastPushError = null;
@@ -410,6 +451,8 @@ export class TraderRunner {
           log("永久发送失败，已跳过", { trader: row.traderId, error: String(error) });
           continue;
         }
+        // 临时失败：释放认领，放回队列下轮重试。
+        store.releaseSignalClaim(row.traderId, row.dedupeKey);
         log("发送失败，留在 outbox", { trader: row.traderId, error: String(error) });
         break;
       }
