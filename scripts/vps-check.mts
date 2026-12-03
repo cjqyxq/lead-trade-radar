@@ -1,0 +1,10 @@
+import { DatabaseSync } from "node:sqlite";
+const db = new DatabaseSync("var/radar.sqlite", { readOnly: true });
+const traders = db.prepare("SELECT id, portfolio_id, bootstrap_done, last_seen_ms, disabled_reason FROM trader").all();
+for (const t of traders) console.log("TRADER", JSON.stringify(t));
+console.log("SIGNALS_TOTAL", JSON.stringify(db.prepare("SELECT COUNT(*) c FROM signal").get()));
+console.log("ORDERS_TOTAL", JSON.stringify(db.prepare("SELECT COUNT(*) c FROM lead_order").get()));
+console.log("PENDING", JSON.stringify(db.prepare("SELECT COUNT(*) c FROM signal WHERE sent_at IS NULL").get()));
+const recent = db.prepare("SELECT trader_id, action, created_at, text FROM signal ORDER BY created_at DESC LIMIT 5").all();
+for (const r of recent) console.log("RECENT", JSON.stringify({ t: r.trader_id, a: r.action, ts: new Date(r.created_at).toISOString(), txt: String(r.text).slice(0, 50) }));
+db.close();
