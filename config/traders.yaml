@@ -74,3 +74,12 @@ traders:
     telegramBotTokenEnv: HAI_KEYI_ZHEYANG_BOT_TOKEN
     telegramChatId: "8970563016"
     pollSeconds: 60
+
+  - id: sky
+    portfolioId: "4532994172262753536"
+    label: Sky株式会社
+    enabled: true
+    # 专属私聊：Thaisky_chat_bot 与 Jianqiao Chen 的私聊 chat id
+    telegramBotTokenEnv: SKY_CHAT_BOT_TOKEN
+    telegramChatId: "8970563016"
+    pollSeconds: 60
