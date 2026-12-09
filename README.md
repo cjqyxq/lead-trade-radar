@@ -32,6 +32,10 @@ npm run stats
 
 # 预览配置的 X 账号最近推文（只打印，不发、不写库）
 npm run tweets
+
+# 给某个带单员的专属机器人发一条测试消息，验证 token/chat 配置与链路是否正常
+npm run test-telegram            # 默认测 sky
+npm run test-telegram -- aoying  # 指定其他带单员 id
 ```
 
 ## 配置
