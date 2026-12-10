@@ -65,16 +65,6 @@ traders:
     telegramChatId: "8970563016"
     pollSeconds: 60
 
-  - id: hai-keyi-zheyang
-    portfolioId: "5300322532383757057"
-    label: 还可以这样
-    # 币安已关闭该项目（BapiError 11012028：当前项目已关闭），停止监控
-    enabled: false
-    # 专属机器人 token 从本机 .env 的 HAI_KEYI_ZHEYANG_BOT_TOKEN 读取
-    telegramBotTokenEnv: HAI_KEYI_ZHEYANG_BOT_TOKEN
-    telegramChatId: "8970563016"
-    pollSeconds: 60
-
   - id: sky
     portfolioId: "4532994172262753536"
     label: Sky株式会社
